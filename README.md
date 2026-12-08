@@ -7,7 +7,7 @@ rules plus a context-gated entropy detector, and ranks what it finds by severity
 
 ```
 go build -o regbait .
-./regbait ./decoded apk folder
+./regbait ./jadx-out
 ```
 
 ## Why the entropy detector is gated
@@ -46,14 +46,16 @@ Twilio, SendGrid, Mailgun, Mailchimp, Algolia, Pusher, Branch.io, Cloudinary, Fa
 DB connection strings, hardcoded `Authorization` headers, keystore/signing passwords in
 `.gradle`/`.properties`, hardcoded crypto keys and IVs.
 
-**Android-specific** — secret-named values in `strings.xml`, `const-string` literals assigned
-into credential-named smali fields.
+**Android-specific** — secret-named values (including `key`, `api_key`, and
+`google_maps_key`) in `strings.xml`, `const-string` literals assigned into credential-named
+smali fields.
 
 ## Usage
 
 ```bash
 regbait ./out                                     # standard scan
-regbait --redact --format json --out f.json ./out # safe to share
+regbait --format json --out f.json ./out          # redacted by default; safer to share
+regbait --show-secrets ./out                      # explicitly include secret values
 regbait --min-severity high ./out                 # only what matters
 regbait --binaries ./out                          # also scan .so/.dex strings
 regbait --decode-base64 ./out                     # unwrap base64-hidden keys
@@ -62,11 +64,19 @@ regbait --only google-api-key,aws-access-key-id ./out
 regbait --list-rules
 ```
 
+regbait scans source/decompiler output directories, not raw `.apk` files. Decompile an APK
+you are authorized to assess with apktool or jadx, then pass the resulting directory. The
+tool does not install or launch external decompilers. Scan summaries report filtered, oversized,
+empty, and skipped binary files; scan errors are printed even without `--verbose`. Files too
+large for in-memory context scanning are reported because context-dependent checks may not run
+on those files.
+
 Formats: `text` (default), `json`, `csv`, `sarif`. SARIF drops straight into GitHub code
 scanning or DefectDojo.
 
 Exit codes: `0` clean, `1` findings at or above `--fail-on` (default `high`), `2` error.
-Use `--fail-on never` to always exit 0.
+Use `--fail-on never` to always exit 0. Reports redact values by default; `--show-secrets`
+includes their unredacted values. `--redact` remains available for explicit redaction.
 
 ### Tuning noise
 

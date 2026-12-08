@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.2.0"
 
 type stringSet []string
 
@@ -51,6 +51,16 @@ func normExts(list []string) map[string]bool {
 		m[v] = true
 	}
 	return m
+}
+
+// regexList collects repeated flag occurrences without comma-splitting, since
+// a regex pattern (e.g. a bounded repeat {2,4}) can legitimately contain one.
+type regexList []string
+
+func (r *regexList) String() string { return strings.Join(*r, " | ") }
+func (r *regexList) Set(v string) error {
+	*r = append(*r, v)
+	return nil
 }
 
 func usage() {
@@ -105,7 +115,8 @@ func run() error {
 		maxLine     = flag.Int("max-line", 64*1024, "window size for very long lines")
 		minSevStr   = flag.String("min-severity", "low", "report findings at or above: info|low|medium|high|critical")
 		failOnStr   = flag.String("fail-on", "high", "exit 1 if a finding at or above this severity exists; 'never' disables")
-		redact      = flag.Bool("redact", false, "mask secret values in output (safe for sharing reports)")
+		redact      = flag.Bool("redact", true, "mask secret values in output (default true)")
+		showSecrets = flag.Bool("show-secrets", false, "include unredacted secret values in output")
 		noEntropy   = flag.Bool("no-entropy", false, "disable the generic high-entropy detector")
 		entB64      = flag.Float64("entropy-b64", 4.3, "min Shannon bits/char for base64/alnum strings")
 		entHex      = flag.Float64("entropy-hex", 3.3, "min Shannon bits/char for hex strings")
@@ -124,9 +135,16 @@ func run() error {
 		maxGenFile  = flag.Int("max-generic-per-file", 10, "drop all generic findings from a file exceeding this count (0 = no cap)")
 		maxGenTotal = flag.Int("max-generic-total", 200, "global cap on generic findings, highest entropy kept (0 = no cap)")
 		maxMem      = flag.Int64("max-in-memory", 16<<20, "files above this size stream without proximity context")
+		includeTest = flag.Bool("include-test-paths", false, "scan bundled test-fixture paths (testing/ packages, Test*.smali in vendor namespaces) instead of skipping them")
+		noVendor    = flag.Bool("no-vendor-filter", false, "disable vendor-path detection entirely (treat all code as first-party)")
+		includeVend = flag.Bool("include-vendor", false, "include vendor-path findings inline (tagged) instead of a separate held-back bucket")
+		noCrossFile = flag.Bool("no-cross-file-dedup", false, "keep one finding per occurrence instead of collapsing identical secret+rule pairs across files")
 		verbose     = flag.Bool("verbose", false, "log scanned paths to stderr")
 	)
-	var onlyRules, skipRules, incExts, excExts, excDirs stringSet
+	var onlyRules, skipRules, incExts, excExts, excDirs, vendorPaths stringSet
+	var allowValues regexList
+	flag.Var(&vendorPaths, "vendor-paths", "comma-separated package prefixes treated as third-party vendor code (default: gms, google-api-client, androidx, firebase)")
+	flag.Var(&allowValues, "allow-value", "regex for values to always treat as non-secret; repeatable")
 	flag.Var(&onlyRules, "only", "comma-separated rule IDs to run exclusively")
 	flag.Var(&skipRules, "skip", "comma-separated rule IDs to disable")
 	flag.Var(&incExts, "ext", "only scan these extensions (e.g. xml,json,smali)")
@@ -172,6 +190,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if !fi.IsDir() && strings.EqualFold(filepath.Ext(abs), ".apk") {
+		return fmt.Errorf("raw APK input is not supported; decompile an APK you are authorized to assess with apktool, then scan its output directory (regbait does not install or run decompilers)")
+	}
 
 	minSev, err := ParseSeverity(*minSevStr)
 	if err != nil {
@@ -206,6 +227,27 @@ func run() error {
 		excludeExts[k] = true
 	}
 
+	var vendorRe *regexp.Regexp
+	if !*noVendor {
+		prefixes := DefaultVendorPrefixes
+		if len(vendorPaths) > 0 {
+			prefixes = vendorPaths
+		}
+		vendorRe = CompilePathPrefixRegex(prefixes)
+	}
+
+	globalAllow, err := CompileRegexList(DefaultGlobalAllow)
+	if err != nil {
+		return fmt.Errorf("internal: default global allowlist: %w", err) // should never happen
+	}
+	if len(allowValues) > 0 {
+		extra, err := CompileRegexList(allowValues)
+		if err != nil {
+			return fmt.Errorf("--allow-value: %w", err)
+		}
+		globalAllow = append(globalAllow, extra...)
+	}
+
 	cfg := Config{
 		Root:              abs,
 		Rules:             rules,
@@ -213,7 +255,7 @@ func run() error {
 		MaxFileSize:       *maxSize,
 		MaxLineLen:        *maxLine,
 		MinSeverity:       minSev,
-		Redact:            *redact,
+		Redact:            *redact && !*showSecrets,
 		EntropyScan:       !*noEntropy,
 		EntropyMinB64:     *entB64,
 		EntropyMinHex:     *entHex,
@@ -234,6 +276,11 @@ func run() error {
 		Baseline:          baseline,
 		ContextChars:      *contextLen,
 		CollapseGeneric:   !*noCollapse,
+		SuppressTestPaths: !*includeTest,
+		VendorPathRe:      vendorRe,
+		IncludeVendor:     *includeVend,
+		GlobalAllow:       globalAllow,
+		CollapseCrossFile: !*noCrossFile,
 		Verbose:           *verbose,
 	}
 	if *excPathRe != "" {
@@ -277,6 +324,7 @@ func run() error {
 		Tool: "regbait", Version: version, Target: abs,
 		StartedAt: start, Duration: elapsed.Round(time.Millisecond).String(),
 		Stats: stats, Findings: findings, NoisyFiles: sc.NoisyFiles(),
+		VendorFindings: sc.VendorFindings(),
 	}
 	if rep.Findings == nil {
 		rep.Findings = []Finding{}
@@ -315,10 +363,11 @@ func run() error {
 	}
 	bw.Flush()
 
-	if *verbose {
-		for _, e := range errs {
-			fmt.Fprintln(os.Stderr, "warn:", e)
-		}
+	for _, e := range errs {
+		fmt.Fprintln(os.Stderr, "scan warning:", e)
+	}
+	if int64(len(errs)) < stats.Errors {
+		fmt.Fprintf(os.Stderr, "scan warning: %d additional error(s) not listed\n", stats.Errors-int64(len(errs)))
 	}
 
 	for _, f := range findings {

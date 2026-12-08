@@ -13,14 +13,15 @@ import (
 )
 
 type Report struct {
-	Tool       string    `json:"tool"`
-	Version    string    `json:"version"`
-	Target     string    `json:"target"`
-	StartedAt  time.Time `json:"started_at"`
-	Duration   string    `json:"duration"`
-	Stats      Stats     `json:"stats"`
-	NoisyFiles []string  `json:"noisy_files,omitempty"`
-	Findings   []Finding `json:"findings"`
+	Tool           string    `json:"tool"`
+	Version        string    `json:"version"`
+	Target         string    `json:"target"`
+	StartedAt      time.Time `json:"started_at"`
+	Duration       string    `json:"duration"`
+	Stats          Stats     `json:"stats"`
+	NoisyFiles     []string  `json:"noisy_files,omitempty"`
+	Findings       []Finding `json:"findings"`
+	VendorFindings []Finding `json:"vendor_findings,omitempty"`
 }
 
 const (
@@ -69,7 +70,9 @@ func WriteText(w io.Writer, rep Report, color bool) {
 	fmt.Fprintf(w, "  skipped  %d   errors %d\n\n", rep.Stats.FilesSkipped, rep.Stats.Errors)
 
 	if len(rep.Findings) == 0 {
-		fmt.Fprintf(w, "  %s\n\n", c.wrap(cGreen, "No findings above the configured threshold."))
+		fmt.Fprintf(w, "  %s\n", c.wrap(cGreen, "No findings above the configured threshold."))
+		writeSuppressionNotes(w, c, rep)
+		fmt.Fprintln(w)
 		return
 	}
 
@@ -92,6 +95,10 @@ func WriteText(w io.Writer, rep Report, color bool) {
 			fmt.Fprintf(w, "  via %s", f.Origin)
 		}
 		fmt.Fprintln(w)
+		if f.Occurrences > 1 {
+			fmt.Fprintf(w, "  %s also at %d other location(s): %s\n",
+				c.wrap(cDim, "dup "), f.Occurrences-1, strings.Join(f.OtherLocations, ", "))
+		}
 		if f.Context != "" {
 			fmt.Fprintf(w, "  %s %s\n", c.wrap(cDim, "ctx "), c.wrap(cDim, f.Context))
 		}
@@ -151,7 +158,47 @@ func WriteText(w io.Writer, rep Report, color bool) {
 		fmt.Fprintf(w, "%s\n", c.wrap(cDim,
 			fmt.Sprintf("  (%d finding(s) suppressed by baseline)", rep.Stats.BaselineHidden)))
 	}
+	writeSuppressionNotes(w, c, rep)
 	fmt.Fprintln(w)
+}
+
+// writeSuppressionNotes prints the "N held back / dropped / collapsed"
+// footnotes shared by both the empty-report and normal-report paths, so
+// someone scanning a vendor-heavy tree still sees where the noise went even
+// when nothing first-party turned up.
+func writeSuppressionNotes(w io.Writer, c colorizer, rep Report) {
+	if rep.Stats.FilesFiltered > 0 || rep.Stats.OversizedFiles > 0 ||
+		rep.Stats.BinarySkipped > 0 || rep.Stats.EmptyFiles > 0 {
+		fmt.Fprintf(w, "%s\n", c.wrap(cDim, fmt.Sprintf(
+			"  skipped breakdown: filters %d, size limit %d, binaries %d (use --binaries to scan), empty %d",
+			rep.Stats.FilesFiltered, rep.Stats.OversizedFiles, rep.Stats.BinarySkipped, rep.Stats.EmptyFiles)))
+	}
+	if rep.Stats.StreamingFiles > 0 {
+		fmt.Fprintf(w, "%s\n", c.wrap(cDim, fmt.Sprintf(
+			"  (%d large file(s) streamed without proximity context; context-dependent checks may not run)",
+			rep.Stats.StreamingFiles)))
+	}
+	if rep.Stats.TestPathSkipped > 0 {
+		fmt.Fprintf(w, "%s\n", c.wrap(cDim, fmt.Sprintf(
+			"  (%d file(s) skipped as bundled test fixtures; use --include-test-paths to scan them)",
+			rep.Stats.TestPathSkipped)))
+	}
+	if len(rep.VendorFindings) > 0 {
+		fmt.Fprintf(w, "%s\n", c.wrap(cDim, fmt.Sprintf(
+			"  (%d finding(s) held back as third-party vendor code; use --include-vendor to see them inline, "+
+				"or --format json to inspect the vendor_findings bucket)",
+			len(rep.VendorFindings))))
+	}
+	if rep.Stats.GlobalAllowed > 0 {
+		fmt.Fprintf(w, "%s\n", c.wrap(cDim, fmt.Sprintf(
+			"  (%d finding(s) dropped as known public values — metadata/OAuth endpoints etc.)",
+			rep.Stats.GlobalAllowed)))
+	}
+	if rep.Stats.CrossFileGroups > 0 {
+		fmt.Fprintf(w, "%s\n", c.wrap(cDim, fmt.Sprintf(
+			"  (%d identical secret(s) collapsed across multiple files/lines; use --no-cross-file-dedup to see every occurrence)",
+			rep.Stats.CrossFileGroups)))
+	}
 }
 
 func WriteJSON(w io.Writer, rep Report) error {
@@ -165,7 +212,8 @@ func WriteCSV(w io.Writer, rep Report) error {
 	defer cw.Flush()
 	if err := cw.Write([]string{
 		"severity", "rule_id", "description", "file", "file_kind",
-		"line", "column", "secret", "entropy", "charset", "origin", "fingerprint",
+		"line", "column", "secret", "entropy", "charset", "origin",
+		"vendor", "occurrences", "other_locations", "fingerprint",
 	}); err != nil {
 		return err
 	}
@@ -173,7 +221,9 @@ func WriteCSV(w io.Writer, rep Report) error {
 		if err := cw.Write([]string{
 			f.Severity, f.RuleID, f.Description, f.File, f.FileKind,
 			strconv.Itoa(f.Line), strconv.Itoa(f.Column), f.Secret,
-			strconv.FormatFloat(f.Entropy, 'f', 3, 64), f.Charset, f.Origin, f.Fingerprint,
+			strconv.FormatFloat(f.Entropy, 'f', 3, 64), f.Charset, f.Origin,
+			strconv.FormatBool(f.Vendor), strconv.Itoa(f.Occurrences),
+			strings.Join(f.OtherLocations, ";"), f.Fingerprint,
 		}); err != nil {
 			return err
 		}
@@ -209,10 +259,14 @@ func WriteSARIF(w io.Writer, rep Report) error {
 		case SevLow, SevInfo:
 			level = "note"
 		}
+		msg := f.Description + " — " + f.Secret
+		if f.Occurrences > 1 {
+			msg += fmt.Sprintf(" (also at %d other location(s))", f.Occurrences-1)
+		}
 		results = append(results, map[string]any{
 			"ruleId":              f.RuleID,
 			"level":               level,
-			"message":             map[string]string{"text": f.Description + " — " + f.Secret},
+			"message":             map[string]string{"text": msg},
 			"partialFingerprints": map[string]string{"regbait/v1": f.Fingerprint},
 			"locations": []map[string]any{{
 				"physicalLocation": map[string]any{

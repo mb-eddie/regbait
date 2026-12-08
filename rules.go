@@ -443,12 +443,20 @@ var DefaultRules = []RuleSpec{
 		},
 	},
 	{
-		ID: "android-strings-xml-secret", Description: "Secret-named value in Android string resources",
-		Regex:       `(?i)<string\s+name="([a-z0-9_]*(?:api[_-]?key|secret|token|password|client[_-]?id|app[_-]?key)[a-z0-9_]*)"[^>]*>([^<]{8,})</string>`,
-		SecretGroup: 2, MinEntropy: 2.8, Severity: "high",
-		PathInclude: `(?i)(strings\.xml|values[^/]*/.*\.xml)$`,
+		ID: "android-strings-xml-secret", Description: "Secret-named value in default-locale Android string resources",
+		Regex:       `(?i)<string\s+name="([a-z0-9_]*(?:api[_-]?key|secret|token|password|client[_-]?id|app[_-]?key)[a-z0-9_]*|(?:[a-z0-9_]+_)?key(?:_[a-z0-9_]+)?)"[^>]*>([^<]{8,})</string>`,
+		SecretGroup: 2, MinEntropy: 3.3, MinLength: 8, Severity: "high",
+		// Only the default values/ folder, never values-<locale>/: translated
+		// resources are 1:1 duplicates of the same key with the string value
+		// in another language, not independent secrets, and scanning every
+		// locale multiplies the same finding N times over for no benefit.
+		PathInclude: `(?i)(^|/)values/[^/]+\.xml$`,
 		Keywords:    []string{"<string"}, Tags: []string{"android"},
-		Allowlist: []string{commonPlaceholder, `^@`},
+		Allowlist: []string{
+			commonPlaceholder, `^@`,
+			`\s`, // translated UI copy ("Enter your password") always contains spaces;
+			// a real secret value never does.
+		},
 	},
 	{
 		ID: "smali-const-string-secret", Description: "Secret assigned into a sensitive-looking smali field",

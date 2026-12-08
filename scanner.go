@@ -22,21 +22,24 @@ import (
 
 // Finding is one reported secret candidate.
 type Finding struct {
-	RuleID      string   `json:"rule_id"`
-	Description string   `json:"description"`
-	Severity    string   `json:"severity"`
-	severity    Severity `json:"-"`
-	File        string   `json:"file"`
-	FileKind    string   `json:"file_kind"`
-	Line        int      `json:"line"`
-	Column      int      `json:"column"`
-	Secret      string   `json:"secret"`
-	Entropy     float64  `json:"entropy"`
-	Charset     string   `json:"charset"`
-	Context     string   `json:"context"`
-	Tags        []string `json:"tags,omitempty"`
-	Origin      string   `json:"origin,omitempty"` // "base64-decoded", "binary-strings"
-	Fingerprint string   `json:"fingerprint"`
+	RuleID         string   `json:"rule_id"`
+	Description    string   `json:"description"`
+	Severity       string   `json:"severity"`
+	severity       Severity `json:"-"`
+	File           string   `json:"file"`
+	FileKind       string   `json:"file_kind"`
+	Line           int      `json:"line"`
+	Column         int      `json:"column"`
+	Secret         string   `json:"secret"`
+	Entropy        float64  `json:"entropy"`
+	Charset        string   `json:"charset"`
+	Context        string   `json:"context"`
+	Tags           []string `json:"tags,omitempty"`
+	Origin         string   `json:"origin,omitempty"` // "base64-decoded", "binary-strings"
+	Fingerprint    string   `json:"fingerprint"`
+	Vendor         bool     `json:"vendor,omitempty"`
+	Occurrences    int      `json:"occurrences,omitempty"`     // >1 when identical content was collapsed across files
+	OtherLocations []string `json:"other_locations,omitempty"` // "file:line" for the collapsed duplicates
 }
 
 // Config holds every knob the scanner exposes.
@@ -77,6 +80,18 @@ type Config struct {
 	SkipRules     map[string]bool
 	Baseline      map[string]bool
 
+	// Vendor/test noise. Decompiled trees bundle third-party SDK source and
+	// that SDK's own test fixtures; neither reflects the app author's secrets.
+	SuppressTestPaths bool
+	VendorPathRe      *regexp.Regexp // nil disables vendor tagging entirely
+	IncludeVendor     bool           // false: vendor findings held in a side bucket
+
+	// Values that are public by nature (well-known endpoints, metadata IPs)
+	// regardless of which rule matched them.
+	GlobalAllow []*regexp.Regexp
+
+	CollapseCrossFile bool // group identical secret+rule across files/lines
+
 	ContextChars int
 	Verbose      bool
 	Progress     func(path string)
@@ -86,6 +101,11 @@ type Stats struct {
 	FilesSeen       int64 `json:"files_seen"`
 	FilesScanned    int64 `json:"files_scanned"`
 	FilesSkipped    int64 `json:"files_skipped"`
+	FilesFiltered   int64 `json:"files_filtered"`
+	OversizedFiles  int64 `json:"oversized_files"`
+	BinarySkipped   int64 `json:"binary_skipped"`
+	EmptyFiles      int64 `json:"empty_files"`
+	StreamingFiles  int64 `json:"streaming_files_without_context"`
 	BytesScanned    int64 `json:"bytes_scanned"`
 	Errors          int64 `json:"errors"`
 	Findings        int64 `json:"findings"`
@@ -93,17 +113,22 @@ type Stats struct {
 	BaselineHidden  int64 `json:"baseline_hidden"`
 	NoiseSuppressed int64 `json:"noise_suppressed"`
 	NoisyFiles      int64 `json:"noisy_files"`
+	TestPathSkipped int64 `json:"test_path_skipped"`
+	VendorHeld      int64 `json:"vendor_held"`       // vendor findings withheld from the main list
+	GlobalAllowed   int64 `json:"global_allowed"`    // dropped by GlobalAllow regexes
+	CrossFileGroups int64 `json:"cross_file_groups"` // findings collapsed into a representative
 }
 
 type Scanner struct {
 	cfg   Config
 	stats Stats
 
-	mu         sync.Mutex
-	findings   []Finding
-	seen       map[string]bool
-	errs       []error
-	noisyFiles []string
+	mu             sync.Mutex
+	findings       []Finding
+	vendorFindings []Finding // held here when IncludeVendor is false
+	seen           map[string]bool
+	errs           []error
+	noisyFiles     []string
 }
 
 func NewScanner(cfg Config) *Scanner {
@@ -245,8 +270,89 @@ func (fc *fileCtx) keywordNear(i int) bool {
 }
 
 // ---------------------------------------------------------------------------
-// Walk and dispatch
+// Vendor & test-fixture suppression
 // ---------------------------------------------------------------------------
+
+// DefaultVendorPrefixes are decompiled package roots that are almost always
+// bundled third-party SDK code, not the app author's own logic. Findings
+// under these are real strings in the binary, but attributing them to "the
+// app's secrets" is usually wrong — they're either the library's own test
+// fixtures or (if genuine) the library vendor's problem, not this app's.
+var DefaultVendorPrefixes = []string{
+	"com/google/android/gms/",
+	"com/google/api/client/",
+	"androidx/",
+	"com/google/firebase/",
+}
+
+// CompilePathPrefixRegex builds a single anchored alternation matching any of
+// the given slash-separated package prefixes, at a path-segment boundary.
+func CompilePathPrefixRegex(prefixes []string) *regexp.Regexp {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	parts := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		p = strings.Trim(p, "/")
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.MustCompile(`(?i)(^|/)(` + strings.Join(parts, "|") + `)/`)
+}
+
+// reTestPackageSegment matches any path containing a literal "testing"
+// package segment — the strongest signal that a file is bundled test
+// fixtures rather than production code, regardless of vendor.
+var reTestPackageSegment = regexp.MustCompile(`(?i)(^|/)testing(/|$)`)
+
+// reTestNamedSmali matches Test*.smali / *Test.smali file names. On its own
+// this is too broad (app authors write tests too), so it is only treated as
+// a suppression signal when combined with a vendor-namespace match.
+var reTestNamedSmali = regexp.MustCompile(`(?i)(^|/)(Test[A-Za-z0-9_]*|[A-Za-z0-9_]*Test)\.smali$`)
+
+// isTestFixturePath reports whether rel looks like a bundled library's own
+// test code rather than application logic.
+func isTestFixturePath(rel string, vendorRe *regexp.Regexp) bool {
+	l := filepath.ToSlash(rel)
+	if reTestPackageSegment.MatchString(l) {
+		return true
+	}
+	if vendorRe != nil && vendorRe.MatchString(l) && reTestNamedSmali.MatchString(l) {
+		return true
+	}
+	return false
+}
+
+// DefaultGlobalAllow covers values that are public by construction: cloud
+// metadata endpoints, OAuth token/discovery URLs, and similar constants that
+// appear in essentially every app that links a Google client library. They
+// are not secrets under any rule, so they are dropped before a finding is
+// ever recorded rather than tagged and left for the person to re-discover.
+var DefaultGlobalAllow = []string{
+	`^169\.254\.169\.254$`,
+	`metadata\.google\.internal`,
+	`^https?://metadata\.google\.internal/computeMetadata/`,
+	`^https://oauth2\.googleapis\.com/(token|tokeninfo|revoke)$`,
+	`^https://accounts\.google\.com/o/oauth2/(token|v2/auth|revoke)$`,
+	`^https://www\.googleapis\.com/oauth2/v[0-9]+/(token|tokeninfo|certs)$`,
+	`^https://sts\.googleapis\.com/v1/token$`,
+	`^https://www\.googleapis\.com/auth/`, // OAuth scope URI prefix, not a credential
+	`^https://accounts\.google\.com/\.well-known/openid-configuration$`,
+	`^https://www\.googleapis\.com/robot/v1/metadata/`,
+}
+
+// CompileRegexList compiles a list of regex strings, reporting which pattern
+// failed if any does.
+func CompileRegexList(patterns []string) ([]*regexp.Regexp, error) {
+	out := make([]*regexp.Regexp, 0, len(patterns))
+	for _, p := range patterns {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return nil, fmt.Errorf("bad pattern %q: %w", p, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}
 
 func (s *Scanner) Run() ([]Finding, Stats, []error) {
 	paths := make(chan string, 512)
@@ -284,8 +390,18 @@ func (s *Scanner) Run() ([]Finding, Stats, []error) {
 			return nil // skip symlinks, sockets, devices
 		}
 		atomic.AddInt64(&s.stats.FilesSeen, 1)
-		if !s.shouldScan(path) {
+		if s.cfg.SuppressTestPaths && isTestFixturePath(s.rel(path), s.cfg.VendorPathRe) {
+			atomic.AddInt64(&s.stats.TestPathSkipped, 1)
 			atomic.AddInt64(&s.stats.FilesSkipped, 1)
+			return nil
+		}
+		if reason := s.skipReason(path); reason != "" {
+			atomic.AddInt64(&s.stats.FilesSkipped, 1)
+			if reason == "binary" {
+				atomic.AddInt64(&s.stats.BinarySkipped, 1)
+			} else {
+				atomic.AddInt64(&s.stats.FilesFiltered, 1)
+			}
 			return nil
 		}
 		paths <- path
@@ -303,42 +419,85 @@ func (s *Scanner) Run() ([]Finding, Stats, []error) {
 		s.collapseGeneric()
 	}
 	s.suppressNoise()
+	s.collapseCrossFile()
 
-	sort.Slice(s.findings, func(i, j int) bool {
-		a, b := s.findings[i], s.findings[j]
-		if a.severity != b.severity {
-			return a.severity > b.severity
+	// Split the vendor bucket out only now, after every finding — vendor and
+	// first-party alike — has gone through the same collapsing, noise-capping
+	// and cross-file dedup. Splitting any earlier would let vendor noise skip
+	// that pipeline entirely, which is how a single library constant used to
+	// end up reported three times under three different rule IDs.
+	if !s.cfg.IncludeVendor {
+		main := s.findings[:0]
+		for _, f := range s.findings {
+			if f.Vendor {
+				s.stats.VendorHeld++
+				s.vendorFindings = append(s.vendorFindings, f)
+				continue
+			}
+			main = append(main, f)
 		}
-		if a.File != b.File {
-			return a.File < b.File
+		s.findings = main
+	}
+
+	sortFindings := func(fs []Finding) {
+		sort.Slice(fs, func(i, j int) bool {
+			a, b := fs[i], fs[j]
+			if a.severity != b.severity {
+				return a.severity > b.severity
+			}
+			if a.File != b.File {
+				return a.File < b.File
+			}
+			if a.Line != b.Line {
+				return a.Line < b.Line
+			}
+			return a.RuleID < b.RuleID
+		})
+	}
+	sortFindings(s.findings)
+	sortFindings(s.vendorFindings)
+
+	// Redaction is applied last, uniformly, after fingerprints, dedup keys and
+	// cross-file value-grouping have all used the real secret. Redacting any
+	// earlier is harmless for a single finding but would need every grouping
+	// step downstream to reason about redacted-vs-real values consistently;
+	// doing it once at the end avoids that entirely.
+	if s.cfg.Redact {
+		for i := range s.findings {
+			s.findings[i].Secret = Redact(s.findings[i].Secret)
+			s.findings[i].Context = ""
 		}
-		if a.Line != b.Line {
-			return a.Line < b.Line
+		for i := range s.vendorFindings {
+			s.vendorFindings[i].Secret = Redact(s.vendorFindings[i].Secret)
+			s.vendorFindings[i].Context = ""
 		}
-		return a.RuleID < b.RuleID
-	})
+	}
+
 	s.stats.Findings = int64(len(s.findings))
 	return s.findings, s.stats, s.errs
 }
 
-func (s *Scanner) shouldScan(path string) bool {
+func (s *Scanner) skipReason(path string) string {
 	if s.cfg.ExcludePathRe != nil && s.cfg.ExcludePathRe.MatchString(path) {
-		return false
+		return "filter"
 	}
 	if s.cfg.IncludePathRe != nil && !s.cfg.IncludePathRe.MatchString(path) {
-		return false
+		return "filter"
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	if len(s.cfg.IncludeExts) > 0 {
-		return s.cfg.IncludeExts[ext]
+		if !s.cfg.IncludeExts[ext] {
+			return "filter"
+		}
+		return ""
 	}
 	if s.cfg.ExcludeExts[ext] {
-		return false
+		return "filter"
 	}
 	if binaryExts[ext] && !s.cfg.ScanBinaries {
-		return false
+		return "binary"
 	}
-	return true
+	return ""
 }
 
 func (s *Scanner) scanFile(path string) error {
@@ -348,9 +507,12 @@ func (s *Scanner) scanFile(path string) error {
 	}
 	if s.cfg.MaxFileSize > 0 && fi.Size() > s.cfg.MaxFileSize {
 		atomic.AddInt64(&s.stats.FilesSkipped, 1)
+		atomic.AddInt64(&s.stats.OversizedFiles, 1)
 		return nil
 	}
 	if fi.Size() == 0 {
+		atomic.AddInt64(&s.stats.FilesSkipped, 1)
+		atomic.AddInt64(&s.stats.EmptyFiles, 1)
 		return nil
 	}
 
@@ -370,19 +532,23 @@ func (s *Scanner) scanFile(path string) error {
 		return err
 	}
 
+	rel := s.rel(path)
+	kind := classifyFile(rel)
+
+	if binary {
+		if !s.cfg.ScanBinaries {
+			atomic.AddInt64(&s.stats.FilesSkipped, 1)
+			atomic.AddInt64(&s.stats.BinarySkipped, 1)
+			return nil
+		}
+	}
 	if s.cfg.Progress != nil {
 		s.cfg.Progress(path)
 	}
 	atomic.AddInt64(&s.stats.FilesScanned, 1)
 	atomic.AddInt64(&s.stats.BytesScanned, fi.Size())
 
-	rel := s.rel(path)
-	kind := classifyFile(rel)
-
 	if binary {
-		if !s.cfg.ScanBinaries {
-			return nil
-		}
 		return s.scanBinary(f, rel, kind)
 	}
 	return s.scanText(f, fi.Size(), rel, kind)
@@ -413,6 +579,7 @@ func (s *Scanner) scanText(r io.Reader, size int64, rel, kind string) error {
 	}
 
 	sc := bufio.NewScanner(r)
+	atomic.AddInt64(&s.stats.StreamingFiles, 1)
 	sc.Buffer(make([]byte, 0, 256*1024), 8*1024*1024)
 	lineNo := 0
 	for sc.Scan() {
@@ -718,6 +885,12 @@ func (s *Scanner) record(f Finding) {
 	if f.severity < s.cfg.MinSeverity {
 		return
 	}
+	for _, re := range s.cfg.GlobalAllow {
+		if re.MatchString(f.Secret) {
+			atomic.AddInt64(&s.stats.GlobalAllowed, 1)
+			return
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -733,10 +906,17 @@ func (s *Scanner) record(f Finding) {
 	}
 	s.seen[key] = true
 
-	if s.cfg.Redact {
-		f.Secret = Redact(f.Secret)
-		f.Context = "" // context would leak what redaction just removed
+	// Vendor status is tagged here but the bucket split happens later, in
+	// Run(), after collapseGeneric/suppressNoise/collapseCrossFile have run
+	// over every finding uniformly. Splitting before that pipeline runs would
+	// let vendor-code noise skip the exact same collapsing and per-file caps
+	// that keep first-party findings readable — which is how a single vendor
+	// constant ends up triple-reported under three different rule IDs.
+	if s.cfg.VendorPathRe != nil && s.cfg.VendorPathRe.MatchString(filepath.ToSlash(f.File)) {
+		f.Vendor = true
+		f.Tags = append(append([]string{}, f.Tags...), "vendor-code")
 	}
+
 	s.findings = append(s.findings, f)
 }
 
@@ -754,37 +934,51 @@ var genericTier = map[string]bool{
 	"hardcoded-iv-or-key-bytes":  true,
 }
 
+// rulePriority ranks how "named" a rule's findings are, for collapseGeneric.
+// A finding is only ever dropped in favour of a STRICTLY higher-priority
+// overlapping match — never an equal-priority one — so two different
+// generic-tier rules that both happen to fire on the same value don't
+// mutually annihilate each other and erase the finding entirely.
+func rulePriority(ruleID string) int {
+	if ruleID == "high-entropy-string" {
+		return 0 // the pure statistical catch-all: lowest confidence
+	}
+	if genericTier[ruleID] {
+		return 1 // keyword-anchored but still broad (generic-assigned-secret, etc.)
+	}
+	return 2 // provider-specific, format-anchored rules (google-api-key, etc.)
+}
+
+// collapseGeneric drops a lower-priority finding whenever the exact same
+// secret value was already identified by a strictly higher-priority rule
+// anywhere else in the scan — not just at the same file+line. This is what
+// stops the same secret from being reported once precisely (e.g. by
+// android-strings-xml-secret on the default-locale resource) and again
+// vaguely (e.g. as a high-entropy-string hit on a translated locale's
+// byte-identical copy of that same value).
 func (s *Scanner) collapseGeneric() {
-	type loc struct {
-		file string
-		line int
-	}
-	specific := map[loc][]string{}
-	for _, f := range s.findings {
-		if !genericTier[f.RuleID] {
-			k := loc{f.File, f.Line}
-			specific[k] = append(specific[k], f.Secret)
+	kept := make([]Finding, 0, len(s.findings))
+	for i, f := range s.findings {
+		p := rulePriority(f.RuleID)
+		if p == 2 {
+			kept = append(kept, f) // named rules are never suppressed
+			continue
 		}
-	}
-	if len(specific) == 0 {
-		return
-	}
-	kept := s.findings[:0]
-	for _, f := range s.findings {
-		if genericTier[f.RuleID] {
-			drop := false
-			for _, sec := range specific[loc{f.File, f.Line}] {
-				// Overlap either way: the generic match may be the whole
-				// literal or an inner capture of the precise one.
-				if strings.Contains(sec, f.Secret) || strings.Contains(f.Secret, sec) {
-					drop = true
-					break
-				}
-			}
-			if drop {
-				s.stats.Deduped++
+		drop := false
+		for j, g := range s.findings {
+			if i == j || rulePriority(g.RuleID) <= p {
 				continue
 			}
+			// Overlap either way: the lower-priority match may be the whole
+			// literal or an inner capture of the higher-priority one.
+			if strings.Contains(g.Secret, f.Secret) || strings.Contains(f.Secret, g.Secret) {
+				drop = true
+				break
+			}
+		}
+		if drop {
+			s.stats.Deduped++
+			continue
 		}
 		kept = append(kept, f)
 	}
@@ -841,8 +1035,70 @@ func (s *Scanner) suppressNoise() {
 	sort.Strings(s.noisyFiles)
 }
 
+// collapseCrossFile groups findings with identical (rule, secret) pairs that
+// appear in more than one file or line — the same bundled JWT test fixture,
+// the same hardcoded metadata path, copy-pasted into several classes — into
+// one representative finding carrying an occurrence count and the additional
+// locations, rather than repeating the same value once per site.
+//
+// Vendor status is part of the grouping key: if the same value happens to
+// appear in both app code and a vendor library, those are kept as separate
+// groups so a first-party finding never gets folded into (and bucketed as)
+// a vendor occurrence, or vice versa.
+func (s *Scanner) collapseCrossFile() {
+	if !s.cfg.CollapseCrossFile {
+		return
+	}
+	type key struct {
+		rule, secret string
+		vendor       bool
+	}
+	groups := map[key][]Finding{}
+	order := []key{}
+	for _, f := range s.findings {
+		k := key{f.RuleID, f.Secret, f.Vendor}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], f)
+	}
+
+	const maxOtherLocations = 8
+	out := make([]Finding, 0, len(order))
+	for _, k := range order {
+		g := groups[k]
+		if len(g) == 1 {
+			out = append(out, g[0])
+			continue
+		}
+		sort.Slice(g, func(i, j int) bool {
+			if g[i].File != g[j].File {
+				return g[i].File < g[j].File
+			}
+			return g[i].Line < g[j].Line
+		})
+		rep := g[0]
+		rep.Occurrences = len(g)
+		for i := 1; i < len(g) && i <= maxOtherLocations; i++ {
+			rep.OtherLocations = append(rep.OtherLocations, fmt.Sprintf("%s:%d", g[i].File, g[i].Line))
+		}
+		if extra := len(g) - 1 - maxOtherLocations; extra > 0 {
+			rep.OtherLocations = append(rep.OtherLocations, fmt.Sprintf("+%d more", extra))
+		}
+		s.stats.CrossFileGroups++
+		s.stats.Deduped += int64(len(g) - 1)
+		out = append(out, rep)
+	}
+	s.findings = out
+}
+
 // NoisyFiles returns files whose generic findings were suppressed wholesale.
 func (s *Scanner) NoisyFiles() []string { return s.noisyFiles }
+
+// VendorFindings returns findings held back because they live under a
+// known third-party vendor path (see Config.VendorPathRe), when
+// Config.IncludeVendor is false. Empty otherwise.
+func (s *Scanner) VendorFindings() []Finding { return s.vendorFindings }
 
 // Redact keeps enough of a secret to correlate findings without printing it.
 func Redact(s string) string {
